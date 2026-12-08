@@ -14,6 +14,24 @@ from `origin/master` (`ab0ec4c`). The container came up healthy with a new, empt
 `https://staging.trustable.nl/projects/audioscribe/` and `/health` return 200 (`1.5.2`).
 **Prompts used**: "deploy audioscribe to staging too"
 
+## [2026-12-08] — Fix: long uploads froze prod (non-blocking ffmpeg split, v1.5.3)
+
+**Session**: claude/fix/nonblocking-audio-split
+**Changed**: transcriber.py, main.py, static/index.html, requirements.txt, test_transcriber.py, BUGS.md, BUILD.md, TEST.md, DOCUMENTATION.md
+**Summary**: Prod logs showed an 85-minute upload freezing the whole server while pydub split
+it on the event loop, close to the 1 GB memory limit (BUG-008). Chunking now runs one
+streaming `ffmpeg -f segment` pass as an asyncio subprocess (16 kHz mono MP3 chunks, the
+resolution Gemini uses anyway), ffprobe runs async, `/api/transcribe` cancels the job when
+the client disconnects and sends SSE keepalives, and the frontend errors out when the stream
+closes without a result. pydub removed from requirements. Bumped `APP_VERSION` to 1.5.3.
+Tested in the linux/amd64 image with `--memory 1g` and an 85-minute 42 MB file: v1.5.2 was
+OOM-killed mid-split; v1.5.3 peaked at 170 MB with `/health` answering in <5 ms throughout,
+split into 6 chunks, and cleaned up ffmpeg + temp files on a mid-split disconnect. Not yet
+deployed; a real-Gemini end-to-end run is still to do on staging.
+Also found: `trustable-vps` and `trustable-contabo` are the same host (144.91.87.103),
+as users `trustable` (no docker access) and `deploy`.
+**Prompts used**: "processing van een audiofile lijkt niet te werken op productie, kun je eens kijken wat er mis gaat" / "ja, maak de fix en test het"
+
 ## [2026-11-24] — First AudioScribe deploy to Contabo prod (v1.5.2)
 
 **Session**: claude/docs/log-contabo-prod-deploy

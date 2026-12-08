@@ -4,7 +4,9 @@ Technical implementation & architecture decisions.
 
 ## Stack
 - **Backend**: FastAPI (`main.py`), `google-genai` 1.47.0, `slowapi` rate limiting,
-  `uvicorn`. Audio chunking via `pydub`/`ffmpeg` in `transcriber.py`.
+  `uvicorn`. Audio over 15 min is chunked in `transcriber.py` by one streaming
+  `ffmpeg -f segment` pass run as an asyncio subprocess (never on the event loop, never
+  decoded into memory; see BUG-008).
 - **Frontend**: single static `static/index.html`, vanilla JS, no build step. Google
   Fonts (Hanken Grotesque, Newsreader, JetBrains Mono).
 - **Models**: `TEXT_MODEL = gemini-3.5-flash`, `LIVE_MODEL = gemini-2.5-flash-native-audio-latest`.

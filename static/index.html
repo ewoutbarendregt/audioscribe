@@ -1101,6 +1101,7 @@ async function streamSSE(resp) {
   const decoder = new TextDecoder();
   let buf = '';
   let segments = [];
+  let gotResult = false;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -1117,6 +1118,7 @@ async function streamSSE(resp) {
       } else if (evt.type === 'debug') {
         pushLog(evt.message);
       } else if (evt.type === 'result' && evt.success) {
+        gotResult = true;
         segments = (evt.segments || []).map(s => ({ speaker: s.speaker || 'Speaker', text: s.text, tsText: s.timestamp || '', time: 0 }));
         S.segments = segments;
         S.loadingMsg = 'Summarizing & extracting action items…';
@@ -1124,6 +1126,9 @@ async function streamSSE(resp) {
       } else if (evt.type === 'error') { throw new Error(evt.message || 'Transcription failed'); }
     }
   }
+  // The connection closed without a result (proxy timeout, server restart):
+  // report it instead of landing on an empty Review screen.
+  if (!gotResult) throw new Error('Connection lost before the transcription finished');
   await summarizeSegments(segments, S.title);
 }
 
