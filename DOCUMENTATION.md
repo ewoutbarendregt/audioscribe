@@ -24,8 +24,7 @@ from `origin/master` (`ab0ec4c`). The container came up healthy with a new, empt
 page has the new "connection lost" handling, `audioscribe_data` is still mounted at `/data`, ffmpeg
 is present, memory at rest 67 MB of 1 GB. Compose again warned about the hand-made
 `trustable_proxy` network and `trustable_audioscribe_data` volume (harmless). Staging and prod both
-run 1.5.3. Rollback: `./deploy.sh prod --ref 4e7c916~1` is the docs merge, so use
-`--ref 702c179` (last 1.5.2 master commit).
+run 1.5.3. Rollback: `./deploy.sh prod --ref 702c179` (the last master commit on 1.5.2).
 **Prompts used**: "Ja, deploy naar prod"
 
 ## [2026-12-08] — Release 1.5.3 to staging, real-Gemini long-file test
