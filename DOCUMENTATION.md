@@ -14,6 +14,19 @@ from `origin/master` (`ab0ec4c`). The container came up healthy with a new, empt
 `https://staging.trustable.nl/projects/audioscribe/` and `/health` return 200 (`1.5.2`).
 **Prompts used**: "deploy audioscribe to staging too"
 
+## [2026-12-08] — Release 1.5.3 to staging, real-Gemini long-file test
+
+**Session**: claude/docs/log-1.5.3-staging
+**Changed**: DOCUMENTATION.md, TEST.md
+**Summary**: Merged PR #6 and ran `./deploy.sh staging --yes` from `origin/master` (`417614b`):
+`REMOTE-DEPLOY-OK`, staging runs `v1.5.3` and is healthy. Then, inside the staging container
+(its own key and `API_TOKEN`), posted a 21-minute two-voice test meeting (macOS `say`, Daniel +
+Karen, a 47 s dialogue looped) to `/api/transcribe`: 2 chunks, 213 segments in 97 s,
+`/health` max 73 ms throughout, 4 SSE keepalives. Speakers stay consistent across the 15:00 chunk
+boundary and the offset timestamps line up with the loop. Test files removed from the container
+afterwards. Prod still runs 1.5.2.
+**Prompts used**: "Ja, merge en deploy"
+
 ## [2026-12-08] — Fix: long uploads froze prod (non-blocking ffmpeg split, v1.5.3)
 
 **Session**: claude/fix/nonblocking-audio-split

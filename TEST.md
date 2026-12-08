@@ -43,7 +43,9 @@ cancel killing ffmpeg and removing partial chunks, and unreadable input.
 - ✅ Disconnect mid-split: ffmpeg killed, upload and chunk files removed from `/tmp`.
 - ✅ Frontend `streamSSE`: progress-only stream → "Connection lost" error; empty result
   still resolves; error event still rejects.
-- ⬜ Real-Gemini end-to-end with a >15-min file (do on staging after deploy).
+- ✅ Real-Gemini end-to-end on staging with a 21-min two-voice file (macOS `say`, looped,
+  posted from inside the container): 2 chunks, 213 segments, 97 s, `/health` ≤ 73 ms,
+  speakers consistent across the chunk boundary, timestamps offset correctly.
 
 ## Manual test prompts
 1. Upload a short multi-speaker MP3 → expect Transcribing… → Review with summary points
