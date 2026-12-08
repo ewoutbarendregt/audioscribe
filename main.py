@@ -49,7 +49,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 # App version - increment with each deployment
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 
 # Gemini models.
 #   TEXT_MODEL: latest GA Flash (transcription model lives in transcriber.py).
@@ -209,6 +209,7 @@ async def auth_logout(request: Request, response: Response):
 # ---------------------------------------------------------------------------
 SUPPORTED_FORMATS = {'.mp3', '.m4a', '.wav', '.flac', '.ogg', '.webm', '.mp4', '.mpeg', '.mpga', '.aac'}
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
+SSE_KEEPALIVE_SECONDS = 15  # idle gap before /api/transcribe sends an SSE comment
 
 # Serve static files
 static_dir = Path(__file__).parent / "static"
@@ -280,10 +281,11 @@ async def transcribe(
         temp_dir = tempfile.gettempdir()
         temp_filename = f"upload_{uuid.uuid4().hex}{file_ext}"
         temp_path = Path(temp_dir) / temp_filename
+        transcribe_task = None
 
         try:
-            # Save file
-            temp_path.write_bytes(content)
+            # Save file (off the event loop: uploads can be up to 100 MB)
+            await asyncio.to_thread(temp_path.write_bytes, content)
 
             # Progress callback
             async def on_progress(stage: str, detail: str = "", percent: int = 0):
@@ -318,14 +320,25 @@ async def transcribe(
                 )
             )
 
-            # Stream progress updates while transcription runs
+            # Stream progress updates while transcription runs. Stop the job when
+            # the client goes away, so an abandoned upload doesn't keep spending
+            # Gemini calls, and send an SSE comment when nothing else was sent for
+            # a while so proxies keep the connection open.
+            loop = asyncio.get_running_loop()
+            last_sent = loop.time()
             while not transcribe_task.done():
+                if await request.is_disconnected():
+                    logger.info("Client disconnected; cancelling transcription of %s", temp_filename)
+                    return
                 try:
                     event = await asyncio.wait_for(progress_queue.get(), timeout=0.5)
                     event_data = json.dumps(event)
                     yield f"data: {event_data}\n\n"
+                    last_sent = loop.time()
                 except asyncio.TimeoutError:
-                    pass
+                    if loop.time() - last_sent >= SSE_KEEPALIVE_SECONDS:
+                        yield ": keepalive\n\n"
+                        last_sent = loop.time()
 
             # Get result
             result = await transcribe_task
@@ -360,9 +373,14 @@ async def transcribe(
             yield f"data: {error_data}\n\n"
 
         finally:
+            # Runs on success, on error, and when the client disconnects (the
+            # generator is then closed or cancelled): never leave the job running.
+            # No await here: this may run inside a cancelled scope. The task
+            # handles its own cleanup (kills ffmpeg, removes chunk files).
+            if transcribe_task is not None and not transcribe_task.done():
+                transcribe_task.cancel()
             # Clean up temp file
-            if temp_path.exists():
-                temp_path.unlink()
+            temp_path.unlink(missing_ok=True)
 
     return StreamingResponse(
         generate_sse(),

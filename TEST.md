@@ -25,6 +25,26 @@ Test strategy, prompts, and coverage status. Source of truth for testing.
 - ⬜ Object → mic capture → `/api/amend-summary` revision quality.
 - ⬜ Same-language summary for non-English audio.
 
+## Unit tests (run inside the image: ffmpeg is not installed on the Mac)
+```bash
+docker buildx build --platform linux/amd64 --load -t audioscribe-test:new .
+docker run --rm --platform linux/amd64 -v "$PWD/test_transcriber.py:/app/test_transcriber.py:ro" -v "$PWD/test_auth.py:/app/test_auth.py:ro" -e GEMINI_API_KEY=dummy audioscribe-test:new python -m unittest -v test_transcriber test_auth
+```
+`test_transcriber` needs ffmpeg and skips without it. It covers chunk count/length and
+order, concurrent splits, the event loop staying responsive during a 40-min split (BUG-008),
+cancel killing ffmpeg and removing partial chunks, and unreadable input.
+
+## Verified (2026-12-08, v1.5.3, dummy key)
+- ✅ Unit tests 9/9 in the linux/amd64 image.
+- ✅ Long-upload benchmark, `--memory 1g` like prod, 85-min 42 MB 48 kHz stereo m4a,
+  `/health` probed every ~0.5 s: v1.5.2 OOM-killed mid-split (stream ended after
+  "Starting"); v1.5.3 peak 170 MB, max `/health` 4 ms, 6 chunks, then the expected
+  invalid-key error from Gemini.
+- ✅ Disconnect mid-split: ffmpeg killed, upload and chunk files removed from `/tmp`.
+- ✅ Frontend `streamSSE`: progress-only stream → "Connection lost" error; empty result
+  still resolves; error event still rejects.
+- ⬜ Real-Gemini end-to-end with a >15-min file (do on staging after deploy).
+
 ## Manual test prompts
 1. Upload a short multi-speaker MP3 → expect Transcribing… → Review with summary points
    + action items; play-aloud reads them with karaoke.

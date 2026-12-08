@@ -10,7 +10,7 @@ import json
 import os
 import queue
 import re
-import subprocess
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -19,12 +19,6 @@ from typing import Optional
 
 from google import genai
 from google.genai import types
-
-try:
-    from pydub import AudioSegment
-    PYDUB_AVAILABLE = True
-except ImportError:
-    PYDUB_AVAILABLE = False
 
 # Gemini model for audio transcription + diarization. Keep this on the latest
 # Flash model (matches TEXT_MODEL in main.py).
@@ -57,53 +51,99 @@ class TranscriptionResult:
     speaker_count: int = 0
 
 
-def get_audio_duration_ffprobe(file_path: Path) -> Optional[float]:
-    """Get audio duration using ffprobe if available."""
+FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None
+
+# Chunks are re-encoded to 16 kHz mono MP3. Gemini downsamples audio to 16 kHz and
+# mixes channels down to one anyway, so this loses nothing it would use and keeps
+# uploads small.
+CHUNK_FFMPEG_ARGS = ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "48k"]
+
+
+async def get_audio_duration_ffprobe(file_path: Path) -> Optional[float]:
+    """Get audio duration with ffprobe, without blocking the event loop."""
     try:
-        result = subprocess.run(
-            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-             '-of', 'default=noprint_wrappers=1:nokey=1', str(file_path)],
-            capture_output=True, text=True, timeout=30
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(file_path),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        if result.returncode == 0:
-            return float(result.stdout.strip())
-    except (subprocess.TimeoutExpired, FileNotFoundError, ValueError):
-        pass
-    return None
-
-
-def get_audio_duration_pydub(file_path: Path) -> Optional[float]:
-    """Get audio duration using pydub."""
-    if not PYDUB_AVAILABLE:
+    except FileNotFoundError:
         return None
     try:
-        audio = AudioSegment.from_file(str(file_path))
-        return len(audio) / 1000.0
-    except Exception:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode != 0:
+        return None
+    try:
+        return float(stdout.decode().strip())
+    except ValueError:
         return None
 
 
-def split_audio_into_chunks(file_path: Path, chunk_minutes: int = MAX_CHUNK_MINUTES) -> list[Path]:
-    """Split audio file into chunks of specified duration."""
-    if not PYDUB_AVAILABLE:
-        raise ImportError("pydub is required for splitting audio")
+async def split_audio_into_chunks(file_path: Path, chunk_minutes: float = MAX_CHUNK_MINUTES) -> list[Path]:
+    """Split audio into chunks of `chunk_minutes` with one streaming ffmpeg pass.
 
-    audio = AudioSegment.from_file(str(file_path))
-    duration_ms = len(audio)
-    chunk_ms = chunk_minutes * 60 * 1000
+    ffmpeg runs as an asyncio subprocess, so the server keeps answering requests
+    (health checks, other users' progress streams) while it works, and it never
+    holds the decoded audio in memory: pydub used to load the whole recording as
+    raw PCM, which for ~85 minutes came close to the container's 1 GB limit. If
+    the caller is cancelled (the client went away), ffmpeg is killed and partial
+    chunk files are removed.
+    """
+    if not FFMPEG_AVAILABLE:
+        raise RuntimeError("ffmpeg is required for splitting audio")
 
-    chunks = []
-    temp_dir = tempfile.gettempdir()
+    temp_dir = Path(tempfile.gettempdir())
     transcription_id = uuid.uuid4().hex
+    prefix = f"transcribe_chunk_{transcription_id}_"
+    pattern = str(temp_dir / f"{prefix}%d.mp3")
 
-    for i, start_ms in enumerate(range(0, duration_ms, chunk_ms)):
-        end_ms = min(start_ms + chunk_ms, duration_ms)
-        chunk = audio[start_ms:end_ms]
+    def created_chunks() -> list[Path]:
+        found = list(temp_dir.glob(f"{prefix}*.mp3"))
+        return sorted(found, key=lambda p: int(p.stem[len(prefix):]))
 
-        chunk_path = Path(temp_dir) / f"transcribe_chunk_{transcription_id}_{i}.mp3"
-        chunk.export(str(chunk_path), format="mp3")
-        chunks.append(chunk_path)
+    def remove_chunks() -> None:
+        for chunk in created_chunks():
+            chunk.unlink(missing_ok=True)
 
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(file_path),
+        *CHUNK_FFMPEG_ARGS,
+        "-f", "segment", "-segment_time", f"{chunk_minutes * 60:g}",
+        "-reset_timestamps", "1",
+        pattern,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await proc.communicate()
+    except BaseException:
+        # Cancelled (client disconnected) or anything else: stop ffmpeg, clean up.
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        remove_chunks()
+        raise
+
+    if proc.returncode != 0:
+        remove_chunks()
+        detail = stderr.decode(errors="replace").strip()[-500:]
+        raise RuntimeError(f"ffmpeg could not split the audio (exit {proc.returncode}): {detail}")
+
+    chunks = created_chunks()
+    if not chunks:
+        raise RuntimeError("ffmpeg produced no audio chunks")
     return chunks
 
 
@@ -390,10 +430,7 @@ async def transcribe_audio_with_progress(
     # Get audio duration
     await report_progress("Analyzing", "Checking audio duration...", 15)
     await report_debug("Detecting audio duration using ffprobe...")
-    duration = get_audio_duration_ffprobe(file_path)
-    if duration is None:
-        await report_debug("ffprobe failed, trying pydub...")
-        duration = get_audio_duration_pydub(file_path)
+    duration = await get_audio_duration_ffprobe(file_path)
 
     duration_str = ""
     if duration:
@@ -406,7 +443,7 @@ async def transcribe_audio_with_progress(
 
     # Check if we need to split the audio
     duration_minutes = (duration or 0) / 60
-    needs_chunking = duration_minutes > MAX_CHUNK_MINUTES and PYDUB_AVAILABLE
+    needs_chunking = duration_minutes > MAX_CHUNK_MINUTES and FFMPEG_AVAILABLE
     await report_debug(f"Chunking needed: {needs_chunking} (threshold: {MAX_CHUNK_MINUTES} min)")
 
     if needs_chunking:
@@ -414,7 +451,7 @@ async def transcribe_audio_with_progress(
         num_chunks = int(duration_minutes / MAX_CHUNK_MINUTES) + 1
         await report_debug(f"Splitting audio into {num_chunks} chunks of {MAX_CHUNK_MINUTES} minutes each")
         await report_progress("Splitting", f"Splitting into {num_chunks} chunks...", 20)
-        chunks = split_audio_into_chunks(file_path, MAX_CHUNK_MINUTES)
+        chunks = await split_audio_into_chunks(file_path, MAX_CHUNK_MINUTES)
         await report_debug(f"Created {len(chunks)} chunk files")
 
         all_segments = []

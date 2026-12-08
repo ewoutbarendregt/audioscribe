@@ -2,6 +2,24 @@
 
 Known issues, bug reports, fix status.
 
+### [BUG-008] Long uploads froze the server and could OOM-kill the container — high
+**Location**: transcriber.py (`split_audio_into_chunks`), main.py (`/api/transcribe`), static/index.html (`streamSSE`)
+**Status**: fixed
+**Found**: 2026-12-08
+**Description**: Recordings over 15 minutes are split into chunks. The split ran pydub
+synchronously on the event loop and decoded the whole recording to raw PCM in memory. On
+prod on 2026-12-08 an 85-minute, 41 MB upload stalled the whole server for ~3 minutes per
+split: health checks timed out (container "unhealthy"), progress stopped streaming, and the
+user re-uploaded the same file, so two jobs ran. Memory reached 780 MB of the 1 GB limit;
+a locally generated 85-minute 48 kHz stereo file got the container OOM-killed. When the
+stream died that way the frontend showed an empty Review screen instead of an error, and an
+abandoned job kept running and spending Gemini calls.
+**Fix**: one streaming `ffmpeg -f segment` pass as an asyncio subprocess (no decoded audio
+in memory, event loop stays free; cancelling kills ffmpeg and removes partial chunks);
+ffprobe is async too; `/api/transcribe` cancels the job when the client disconnects and
+sends an SSE keepalive comment after 15 s of silence; the frontend reports a stream that
+ends without a result. pydub dropped. Branch `claude/fix/nonblocking-audio-split` (v1.5.3).
+
 ### [BUG-007] AudioScribe deploys still targeted the old Hetzner prod and piped server steps over stdin — high
 **Location**: deploy.sh
 **Status**: fixed
